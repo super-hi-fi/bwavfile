@@ -256,6 +256,14 @@ impl<R: Read + Seek> Parser<R> {
                 content_length: this_size,
             };
 
+            // guard against panic when attempting to read an invalid chunk
+            if remaining < 8 + this_displacement {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk size larger than remaining",
+                ));
+            }
+
             state = State::ReadyForChunk {
                 at: at + 8 + this_displacement,
                 remaining: remaining - 8 - this_displacement,
