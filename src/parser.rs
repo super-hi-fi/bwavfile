@@ -248,7 +248,6 @@ impl<R: Read + Seek> Parser<R> {
             } else {
                 this_size
             };
-            self.stream.seek(Current(this_displacement as i64))?;
 
             event = Event::BeginChunk {
                 signature: this_fourcc,
@@ -256,13 +255,17 @@ impl<R: Read + Seek> Parser<R> {
                 content_length: this_size,
             };
 
-            // guard against panic when attempting to read an invalid chunk
-            if remaining < 8 + this_displacement {
+            // guard against panic when attempting to read an invalid chunk;
+            // the guard checks the unpadded size because a final odd-sized
+            // chunk may legitimately omit its alignment pad byte at EOF
+            if remaining < 8 + this_size {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "chunk size larger than remaining",
                 ));
             }
+            let this_displacement = this_displacement.min(remaining - 8);
+            self.stream.seek(Current(this_displacement as i64))?;
 
             state = State::ReadyForChunk {
                 at: at + 8 + this_displacement,
