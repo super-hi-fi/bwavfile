@@ -267,3 +267,41 @@ fn test_chunk_overrunning_eof_is_rejected() {
         "a chunk that truly overruns the RIFF extent must still be rejected"
     );
 }
+
+/// A physically truncated file: header self-consistent (RIFF and data both
+/// declare `declared_data_size`), but only `actual_data_bytes` are present.
+fn truncated_wav(declared_data_size: u32, actual_data_bytes: u32) -> Vec<u8> {
+    let mut v: Vec<u8> = vec![];
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(4 + (8 + 16) + 8 + declared_data_size).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&1u16.to_le_bytes()); // mono
+    v.extend_from_slice(&44100u32.to_le_bytes());
+    v.extend_from_slice(&88200u32.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes()); // block alignment
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&declared_data_size.to_le_bytes());
+    v.extend((1..=actual_data_bytes).map(|i| i as u8));
+    v
+}
+
+#[test]
+fn test_truncated_data_chunk_delivers_partial_frames() {
+    use std::io::Cursor;
+
+    // declares 40 frames (80 bytes) but holds only 11 bytes = 5 whole frames
+    let r = bwavfile::WaveReader::new(Cursor::new(truncated_wav(80, 11))).unwrap();
+    let mut frames = r.audio_frame_reader().unwrap();
+    let mut buffer = vec![0i16; 40];
+    assert_eq!(frames.read_frames(&mut buffer).unwrap(), 5);
+    let expected: Vec<i16> = (0..5)
+        .map(|i| i16::from_le_bytes([(2 * i + 1) as u8, (2 * i + 2) as u8]))
+        .collect();
+    assert_eq!(&buffer[..5], &expected[..]);
+    // no progress is possible past the physical end: the error surfaces
+    assert!(frames.read_frames(&mut buffer).is_err());
+}
