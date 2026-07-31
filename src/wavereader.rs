@@ -124,7 +124,7 @@ impl<R: Read + Seek> AudioFrameReader<R> {
         let frames_to_read = frames_requested.min(frames_remaining);
         let samples_to_read = frames_to_read as usize * channel_count;
 
-        match (common_format, bits_per_sample) {
+        let samples_read = match (common_format, bits_per_sample) {
             (IntegerPCM, 8) => read_into_buffer(samples_to_read, buffer, || {
                 Ok(self.inner.read_u8()?.to_sample())
             }),
@@ -146,7 +146,9 @@ impl<R: Read + Seek> AudioFrameReader<R> {
             ),
         }?;
 
-        Ok(frames_to_read)
+        // whole frames only; a file that ends mid-frame delivers the frames
+        // that completed
+        Ok((samples_read / channel_count) as u64)
     }
 }
 
@@ -154,15 +156,26 @@ fn read_into_buffer<S, F>(
     sample_count: usize,
     buffer: &mut [S],
     mut read_fn: F,
-) -> Result<(), Error>
+) -> Result<usize, Error>
 where
     F: FnMut() -> Result<S, Error>,
 {
-    for output in buffer.iter_mut().take(sample_count) {
-        *output = read_fn()?;
+    for (index, output) in buffer.iter_mut().take(sample_count).enumerate() {
+        match read_fn() {
+            Ok(sample) => *output = sample,
+            // A truncated file (data chunk declaring more bytes than the
+            // stream holds) ends mid-buffer: deliver the samples that were
+            // read; the next call makes no progress and surfaces the error.
+            Err(Error::IOError(ref err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof && index > 0 =>
+            {
+                return Ok(index);
+            },
+            Err(err) => return Err(err),
+        }
     }
 
-    Ok(())
+    Ok(sample_count)
 }
 
 /// Wave, Broadcast-WAV and RF64/BW64 parser/reader.

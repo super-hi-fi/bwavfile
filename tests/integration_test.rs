@@ -219,3 +219,89 @@ fn test_cue_read_sounddevices() {
     assert_eq!(cue_points[5].note, None);
     assert_eq!(cue_points[5].offset, 385024);
 }
+
+/// Build a 16-bit mono PCM WAV whose `data` chunk is the final chunk,
+/// declares `declared_data_size` bytes, is backed by `actual_data_bytes`
+/// bytes, and carries no alignment pad byte after it.
+fn wav_with_final_data_chunk(declared_data_size: u32, actual_data_bytes: u32) -> Vec<u8> {
+    let mut v: Vec<u8> = vec![];
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(4 + (8 + 16) + 8 + actual_data_bytes).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&1u16.to_le_bytes()); // mono
+    v.extend_from_slice(&44100u32.to_le_bytes());
+    v.extend_from_slice(&88200u32.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes()); // block alignment
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&declared_data_size.to_le_bytes());
+    v.extend((0..actual_data_bytes).map(|i| i as u8));
+    v
+}
+
+#[test]
+fn test_odd_final_chunk_without_pad_byte() -> Result<(), Error> {
+    use std::io::Cursor;
+
+    let wav = wav_with_final_data_chunk(11, 11);
+    let mut r = bwavfile::WaveReader::new(Cursor::new(wav))?;
+    assert_eq!(r.frame_length()?, 5);
+
+    let mut frames = r.audio_frame_reader()?;
+    let mut buffer = vec![0i16; 5];
+    assert_eq!(frames.read_frames(&mut buffer)?, 5);
+    assert_eq!(frames.read_frames(&mut buffer)?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_chunk_overrunning_eof_is_rejected() {
+    use std::io::Cursor;
+
+    let wav = wav_with_final_data_chunk(40, 11);
+    assert!(
+        bwavfile::WaveReader::new(Cursor::new(wav)).is_err(),
+        "a chunk that truly overruns the RIFF extent must still be rejected"
+    );
+}
+
+/// A physically truncated file: header self-consistent (RIFF and data both
+/// declare `declared_data_size`), but only `actual_data_bytes` are present.
+fn truncated_wav(declared_data_size: u32, actual_data_bytes: u32) -> Vec<u8> {
+    let mut v: Vec<u8> = vec![];
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(4 + (8 + 16) + 8 + declared_data_size).to_le_bytes());
+    v.extend_from_slice(b"WAVE");
+    v.extend_from_slice(b"fmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&1u16.to_le_bytes()); // mono
+    v.extend_from_slice(&44100u32.to_le_bytes());
+    v.extend_from_slice(&88200u32.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes()); // block alignment
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&declared_data_size.to_le_bytes());
+    v.extend((1..=actual_data_bytes).map(|i| i as u8));
+    v
+}
+
+#[test]
+fn test_truncated_data_chunk_delivers_partial_frames() {
+    use std::io::Cursor;
+
+    // declares 40 frames (80 bytes) but holds only 11 bytes = 5 whole frames
+    let r = bwavfile::WaveReader::new(Cursor::new(truncated_wav(80, 11))).unwrap();
+    let mut frames = r.audio_frame_reader().unwrap();
+    let mut buffer = vec![0i16; 40];
+    assert_eq!(frames.read_frames(&mut buffer).unwrap(), 5);
+    let expected: Vec<i16> = (0..5)
+        .map(|i| i16::from_le_bytes([(2 * i + 1) as u8, (2 * i + 2) as u8]))
+        .collect();
+    assert_eq!(&buffer[..5], &expected[..]);
+    // no progress is possible past the physical end: the error surfaces
+    assert!(frames.read_frames(&mut buffer).is_err());
+}
